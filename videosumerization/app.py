@@ -29,16 +29,18 @@ st.title("Phidata YouTube Video AI Summarizer 🎥")
 st.header("Powered by Gemini 2.0 Flash Exp")
 
 @st.cache_resource
-def initialize_agent():
+def initialize_web_search_agent():
     return Agent(
-        name="YouTube Video AI Analyzer",
+        name="Web Search Agent",
         model=Gemini(id="gemini-2.0-flash-exp"),
         tools=[DuckDuckGo()],
         markdown=True,
+        include_sources=True,
+        show_tool_calls=True,
     )
 
-# Initialize the agent
-multimodal_Agent = initialize_agent()
+# Initialize the web search agent
+web_search_agent = initialize_web_search_agent()
 
 # Input for YouTube URL
 youtube_url = st.text_input(
@@ -94,8 +96,8 @@ if youtube_url:
                                 """
                             )
 
-                            # AI agent processing
-                            response = multimodal_Agent.run(analysis_prompt)
+                            # AI agent processing with web search capabilities
+                            response = web_search_agent.run(analysis_prompt)
 
                         # Display the result
                         st.subheader("Analysis Result")
