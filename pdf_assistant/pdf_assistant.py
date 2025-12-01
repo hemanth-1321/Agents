@@ -1,53 +1,102 @@
-import typer
-from typing import Optional,List
-from phi.assistant import Assistant
-from phi.storage.assistant.postgres import PgAssistantStorage
-from phi.knowledge.pdf import PDFUrlKnowledgeBase
-from phi.vectordb.pgvector import PgVector2
-
 import os
+import uuid
+import tempfile
+import requests
+from pathlib import Path
+
+import typer
 from dotenv import load_dotenv
+
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_community.vectorstores.pgvector import PGVector
+from langchain_community.embeddings.groq import GroqEmbeddings
+from langchain_community.chat_message_histories import PostgresChatMessageHistory
+from langchain.chains import ConversationalRetrievalChain
+from langchain.chat_models import ChatOpenAI
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+
 load_dotenv()
 
-os.environ["GROQ_API_KEY"]=os.getenv("GROQ_API_KEY")
-db_url = "postgresql+psycopg://ai:ai@localhost:5532/ai"
+# Environment and database configuration
+os.environ["GROQ_API_KEY"] = os.getenv("GROQ_API_KEY")
+DB_URL = "postgresql+psycopg://ai:ai@localhost:5532/ai"
+RUN_ID_FILE = Path("run_id.txt")
 
-knowledge_base=PDFUrlKnowledgeBase(
-    urls=["https://phi-public.s3.amazonaws.com/recipes/ThaiRecipes.pdf"],
-    vector_db=PgVector2(collection="recipes",db_url=db_url)
-)
+# Knowledge base setup
+PDF_URL = "https://phi-public.s3.amazonaws.com/recipes/ThaiRecipes.pdf"
 
-knowledge_base.load()
+def download_pdf(url: str) -> str:
+    response = requests.get(url)
+    response.raise_for_status()
+    tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+    tmp_file.write(response.content)
+    tmp_file.close()
+    return tmp_file.name
 
-storage=PgAssistantStorage(table_name="pdf_assistant",db_url=db_url)
+def load_and_index_pdf(pdf_path: str, collection_name: str = "recipes"):
+    loader = PyPDFLoader(pdf_path)
+    documents = loader.load()
+    splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+    docs_split = splitter.split_documents(documents)
+
+    embeddings = GroqEmbeddings()
+    vectorstore = PGVector(
+        embedding=embeddings,
+        collection_name=collection_name,
+        connection_string=DB_URL,
+    )
+    vectorstore.add_documents(docs_split)
+    return vectorstore
+
+# Load or create vector store
+if not Path("vectorstore_initialized.txt").exists():
+    pdf_path = download_pdf(PDF_URL)
+    vectorstore = load_and_index_pdf(pdf_path)
+    Path("vectorstore_initialized.txt").touch()
+else:
+    # Assume vectorstore already exists in DB
+    embeddings = GroqEmbeddings()
+    vectorstore = PGVector(
+        embedding=embeddings,
+        collection_name="recipes",
+        connection_string=DB_URL,
+    )
 
 def pdf_assistant(new: bool = False, user: str = "user"):
-    run_id: Optional[str] = None
-
-    if not new:
-        existing_run_ids: List[str] = storage.get_all_run_ids(user)
-        if len(existing_run_ids) > 0:
-            run_id = existing_run_ids[0]
-
-    assistant = Assistant(
-        run_id=run_id,
-        user_id=user,
-        knowledge_base=knowledge_base,
-        storage=storage,
-        # Show tool calls in the response
-        show_tool_calls=True,
-        # Enable the assistant to search the knowledge base
-        search_knowledge=True,
-        # Enable the assistant to read the chat history
-        read_chat_history=True,
-    )
-    if run_id is None:
-        run_id = assistant.run_id
-        print(f"Started Run: {run_id}\n")
+    # Determine run ID
+    if not new and RUN_ID_FILE.exists():
+        run_id = RUN_ID_FILE.read_text().strip()
     else:
-        print(f"Continuing Run: {run_id}\n")
+        run_id = str(uuid.uuid4())
+        RUN_ID_FILE.write_text(run_id)
 
-    assistant.cli_app(markdown=True)
+    # Setup memory for conversation
+    memory = PostgresChatMessageHistory(
+        session_id=run_id,
+        connection_string=DB_URL,
+    )
 
-if __name__=="__main__":
+    # Setup LLM and chain
+    llm = ChatOpenAI(temperature=0, model="gpt-4o-mini")
+    chain = ConversationalRetrievalChain.from_llm(
+        llm=llm,
+        retriever=vectorstore.as_retriever(),
+        memory=memory,
+        return_source_documents=True,
+    )
+
+    print(f"Run ID: {run_id}\nType 'exit' or 'quit' to end the session.\n")
+
+    while True:
+        user_input = input("You: ")
+        if user_input.lower() in {"exit", "quit"}:
+            print("Session ended.")
+            break
+        if not user_input.strip():
+            continue
+        response = chain({"question": user_input})
+        answer = response.get("answer", "")
+        print(f"Assistant: {answer}\n")
+
+if __name__ == "__main__":
     typer.run(pdf_assistant)
